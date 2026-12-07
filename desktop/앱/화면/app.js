@@ -68,6 +68,7 @@
   const Formats = window.MeetingFormats;
   const Todos = window.MeetingTodos;
   const Activity = window.MeetingActivity || null;
+  const AudioSplit = window.MeetingAudioSplit || null;
   // AI 요청 기록 모듈이 없으면(옛 화면 시험 등) 기록만 건너뛰고 나머지는 그대로 동작한다.
   const TODO_NOTICES = { editing: "고치던 할 일을 저장하거나 취소해 주세요.", saving: "할 일을 저장하는 중입니다. 잠시 뒤 다시 눌러 주세요." };
   const formatLabels = Formats.LABELS;
@@ -762,7 +763,7 @@
       const row = document.createElement("li");
       const name = element(
         "span",
-        `파일 ${String(index + 1).padStart(3, "0")} · ${part.blob ? `${(part.blob.size / 1_048_576).toFixed(1)} MB` : "녹음 중"} · ${part.transcript ? (part.applied ? "전사 완료" : "전사 반영 대기") : "전사 대기"}`,
+        `파일 ${String(index + 1).padStart(3, "0")} · ${part.blob ? `${(part.blob.size / 1_048_576).toFixed(1)} MB` : "녹음 중"} · ${part.empty ? "발언 없음" : part.transcript ? (part.applied ? "전사 완료" : "전사 반영 대기") : "전사 대기"}`,
       );
       row.append(name);
       if (part.blob) {
@@ -1116,10 +1117,6 @@
       announce("진행 중인 작업을 마친 뒤 파일을 불러오세요.");
       return;
     }
-    if (files.some((file) => file.size > state.maxAudioBytes)) {
-      announce("각 오디오 파일은 22MB 이하여야 합니다.");
-      return;
-    }
     let types;
     try {
       types = await Promise.all(files.map(audioType));
@@ -1139,13 +1136,29 @@
       announce(`‘${unknown.name}’ 파일은 불러올 수 없습니다. m4a·mp4·webm·wav 음성 파일만 불러올 수 있습니다.`);
       return;
     }
+    let prepared;
+    try {
+      prepared = [];
+      for (const [index, file] of files.entries()) prepared.push(await prepareAudio(file, types[index]));
+    } catch {
+      if (ticket === importTicket) announce("고른 파일을 읽지 못했습니다. 파일을 다시 골라 주세요.");
+      return;
+    }
+    // 22MB나 20분이 넘는 m4a·mp4는 목차를 읽어 나눈다. 읽는 사이에 다른 파일을 골랐거나 녹음·분석이 시작됐으면 이 결과는 버린다.
+    if (ticket !== importTicket) return;
+    if (busy()) {
+      announce("진행 중인 작업을 마친 뒤 파일을 불러오세요.");
+      return;
+    }
+    const refused = prepared.find((item) => item.message);
+    if (refused) {
+      announce(refused.message);
+      return;
+    }
     // 고른 파일을 모두 확인한 뒤에만 지금 원음과 전사를 바꾼다. 하나라도 맞지 않으면 아무것도 바꾸지 않는다.
     if (!confirmReplacement()) return;
     clearParts();
-    state.parts = files.map((file, index) => {
-      const blob = new File([file], file.name, { type: types[index], lastModified: file.lastModified });
-      return { blob, url: URL.createObjectURL(blob), saved: true, transcript: "", applied: false };
-    });
+    state.parts = prepared.flatMap((item) => item.blobs).map((blob) => ({ blob, url: URL.createObjectURL(blob), saved: true, transcript: "", applied: false }));
     renderParts();
     resetResult();
     clearActivity();
@@ -1161,7 +1174,34 @@
     state.finishMode = null;
     ui["retry-analysis"].hidden = false;
     workflow("음성을 불러왔습니다. ‘저장·분석 다시 시도’를 누르면 보관하고 분석합니다.");
-    announce(`${files.length}개 파일을 이름 순서대로 불러왔습니다. 전사할 때만 외부로 전송됩니다.`);
+    announce(importedMessage(files, prepared, state.parts.length));
+  }
+
+  async function prepareAudio(file, type) {
+    // 고른 파일 하나를 담을 원음 목록(blobs)으로 바꾼다. 거절할 때는 안내 문구(message)만 돌려준다.
+    // m4a·mp4는 나누기 모듈이 그대로 담을지·나눌지·거절할지 정하고, webm·wav는 지금처럼 22MB까지만 받는다.
+    const whole = () => ({ blobs: [new File([file], file.name, { type, lastModified: file.lastModified })] });
+    if (type === "audio/mp4" && AudioSplit) {
+      const result = await AudioSplit.prepare(file, { maxBytes: state.maxAudioBytes });
+      if (result.kind === "whole") return whole();
+      if (result.kind === "split") return { blobs: result.parts, seconds: result.seconds };
+      return { message: result.kind === "tooLong" ? AudioSplit.messages.tooLong(file.name) : AudioSplit.messages.unsplittable(file.name) };
+    }
+    if (file.size <= state.maxAudioBytes) return whole();
+    return { message: AudioSplit ? AudioSplit.messages.tooBig(file.name) : "각 오디오 파일은 22MB 이하여야 합니다." };
+    // 나누기 모듈을 읽지 못했으면 예전처럼 22MB가 넘는 파일을 모두 거절한다.
+  }
+
+  function importedMessage(files, prepared, count) {
+    // 불러온 결과 안내다. 나눈 파일이 있으면 몇 개로 나눴는지 알린다.
+    const split = prepared.filter((item) => item.seconds);
+    const privacy = "전사할 때만 외부로 전송됩니다.";
+    if (!split.length) return `${files.length}개 파일을 이름 순서대로 불러왔습니다. ${privacy}`;
+    if (files.length === 1) {
+      const minutes = Math.max(1, Math.round(Math.max(...split[0].seconds) / 60));
+      return `‘${files[0].name}’ 파일을 다시 압축하지 않고 약 ${minutes}분씩 ${count}개로 나눠 불러왔습니다. ${privacy}`;
+    }
+    return `${files.length}개 파일을 이름 순서대로 불러왔습니다. 긴 파일은 다시 압축하지 않고 20분 이하로 나눠 모두 ${count}개입니다. ${privacy}`;
   }
 
   function setBusy(controller) {
@@ -1204,7 +1244,10 @@
         signal,
       }, { type: "sendTranscript", part: index + 1, total, bytes: part.blob.size });
       assertAI(signal);
-      part.transcript = result.text || "";
+      const text = result.text || "";
+      part.transcript = text.trim() ? text : "";
+      part.empty = !part.transcript;
+      // 나눈 조각처럼 발언이 없는 구간은 빈 글로 온다. 그 조각은 발언 없음으로 표시하고 다음 조각으로 넘어간다. 전체가 비었는지는 부른 쪽이 본다.
       if (ui.transcript.value !== before) {
         renderParts();
         throw new Error(
