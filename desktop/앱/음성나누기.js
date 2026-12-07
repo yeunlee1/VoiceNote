@@ -186,8 +186,8 @@
     if (!AAC_TYPES.has(objectType)) throw unsupported('AAC 소리가 아닙니다.');
     if (objectType === 0x40 && !AAC_OBJECTS.has(audioObject(view, config))) throw unsupported('AAC 계열이 아닌 MPEG-4 오디오입니다.');
     const copied = raw.slice(entry.start, entry.end);
-    new DataView(copied.buffer).setUint16(14, 1);
-    // 새 조각의 데이터 참조표에는 이 파일을 가리키는 1번 하나만 있어서, 설명의 참조 번호(머리 8바이트와 예약 6바이트 다음)를 1로 맞춘다.
+    new DataView(copied.buffer).setUint16(entry.body - entry.start + 6, 1);
+    // 새 조각의 데이터 참조표에는 이 파일을 가리키는 1번 하나만 있어서, 설명의 참조 번호(상자 머리 8 또는 16바이트와 예약 6바이트 다음)를 1로 맞춘다.
     return full('stsd', 0, 0, u32(1), copied);
   }
   function entryCount(view, child, width) {
@@ -246,7 +246,8 @@
           offsets[sample] = position;
           position += sizes[sample];
         }
-        if (position > chunks[chunk - 1]) runs.push([chunks[chunk - 1], position]);
+        if (perChunk) runs.push([chunks[chunk - 1], position]);
+        // 표본 크기가 모두 0인 묶음도 위치는 검사하도록 길이 0 구간으로 남긴다.
       }
     }
     if (sample !== sizes.length) throw unsupported('묶음표와 표본 수가 다릅니다.');
@@ -254,12 +255,16 @@
   }
   function checkRuns(runs, media) {
     // 묶음마다 소리 영역(mdat 몸통) 하나 안에 들어 있어야 하고 묶음끼리 겹치면 안 된다. 목차나 다른 상자를 소리로 옮기지 않기 위함이다.
-    runs.sort((a, b) => a[0] - b[0]);
+    // mdat 상자의 크기 칸 0(파일 끝까지)은 topLevel이 몸통 끝을 파일 끝으로 정해 두었고, 여기서는 표본 바이트 구간만 본다.
+    runs.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let bytes = 0;
     for (let i = 0; i < runs.length; i++) {
       const [start, end] = runs[i];
       if (i && start < runs[i - 1][1]) throw unsupported('묶음이 서로 겹칩니다.');
       if (!media.some(([from, to]) => from <= start && end <= to)) throw unsupported('묶음이 소리 영역 밖을 가리킵니다.');
+      bytes += end - start;
     }
+    if (!bytes) throw unsupported('소리 바이트가 없습니다.');
   }
 
   async function read(file) {

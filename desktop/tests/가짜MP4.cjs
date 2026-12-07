@@ -27,7 +27,11 @@ function esds(objectType, { aot = 2, noSpecific = false, endlessLength = false }
   const head = endlessLength ? Buffer.from([0x03, 0x80, 0x80, 0x80, 0x80 | length]) : Buffer.from([0x03, length]);
   return full('esds', 0, 0, head, u16(1), Buffer.from([0]), config, sl);
 }
-const mp4a = (objectType = 0x40, options = {}) => box('mp4a', Buffer.alloc(6), u16(options.dataReference ?? 1), Buffer.alloc(8), u16(1), u16(16), u16(0), u16(0), u32(48000 * 65536), esds(objectType, options));
+function mp4a(objectType = 0x40, options = {}) {
+  // largeEntry는 크기 칸이 1이고 뒤 8바이트에 크기를 적는 16바이트 머리의 소리 설명이다.
+  const body = Buffer.concat([Buffer.alloc(6), u16(options.dataReference ?? 1), Buffer.alloc(8), u16(1), u16(16), u16(0), u16(0), u32(48000 * 65536), esds(objectType, options)]);
+  return options.largeEntry ? large('mp4a', body) : box('mp4a', body);
+}
 const alac = () => box('alac', Buffer.alloc(6), u16(1), Buffer.alloc(8), u16(1), u16(16), u16(0), u16(0), u32(48000 * 65536));
 function dinf(entries = ['self']) {
   // 데이터 참조표. self는 이 파일 안(플래그 1), external은 다른 파일을 가리키는 주소 항목이다.
