@@ -1173,7 +1173,10 @@
     state.audioStored = false;
     state.finishMode = null;
     ui["retry-analysis"].hidden = false;
-    workflow("음성을 불러왔습니다. ‘저장·분석 다시 시도’를 누르면 보관하고 분석합니다.");
+    workflow(prepared.some((item) => item.seconds)
+      ? `음성을 불러왔습니다. 긴 파일은 다시 압축하지 않고 나눠 모두 ${state.parts.length}개로 담았습니다. ‘저장·분석 다시 시도’를 누르면 보관하고 분석합니다.`
+      : "음성을 불러왔습니다. ‘저장·분석 다시 시도’를 누르면 보관하고 분석합니다.");
+    // 몇 초 뒤 사라지는 알림과 달리 이 안내는 화면에 남으므로 나눈 조각 수도 여기에 적는다.
     announce(importedMessage(files, prepared, state.parts.length));
   }
 
@@ -1259,6 +1262,15 @@
       state.notesSaved = false;
       renderParts();
     }
+    if (!ui.transcript.value.trim() && state.parts.length && state.parts.every((part) => part.empty)) {
+      for (const part of state.parts) {
+        part.applied = false;
+        part.empty = false;
+      }
+      renderParts();
+      throw new Error("전사 내용이 비어 있습니다.");
+    }
+    // 조각 전사가 모두 비었으면 실패로 알린다. 다시 시도할 때 그 조각들을 다시 보내도록 처리 표시를 되돌린다. 일부만 빈 조각은 그대로 건너뛴다.
     return ui.transcript.value;
   }
 
@@ -1298,8 +1310,10 @@
 
   async function transcribe() {
     await paidTask(async (signal) => {
-      await requestTranscription(signal);
+      const transcript = (await requestTranscription(signal)).trim();
       assertAI(signal);
+      if (!transcript) throw new Error("전사 내용이 비어 있습니다.");
+      // 받은 전사가 없으면 받았다고 알리거나 체험 횟수를 확정하지 않는다.
       await settleTrial("finish", state.analysisId);
       announce(withTrialWarning("전사를 받았습니다. 내용을 검토하고 수정할 수 있습니다."));
     });

@@ -281,6 +281,61 @@ test('나눈 조각 하나의 전사 글이 비어도 멈추지 않고 나머지
   assert.match(none.ui.status.textContent, /전사 내용이 비어 있습니다/);
 });
 
+test('조각 전사가 모두 비면 실패로 알리고, 다시 시도하면 그 조각들을 다시 전사한다', async () => {
+  let calls = 0, emptyUntil = Infinity;
+  const flow = fixture(null, { '/api/transcribe': () => Response.json({ text: ++calls <= emptyUntil ? '' : `발언 ${calls}` }) }, { finishMode: 'transcript' });
+  flow.state.keyConfigured = true;
+  flow.state.maxAudioBytes = 40_000;
+  await flow.importAudio(picked(['긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  const count = flow.state.parts.length;
+  emptyUntil = count;
+  await flow.finishMeeting();
+  assert.match(flow.ui.status.textContent, /전사 내용이 비어 있습니다/);
+  assert.equal(calls, count);
+  assert.ok(Array.from(flow.state.parts).every(part => !part.applied && !part.empty), '다시 보낼 수 있게 조각 상태를 되돌린다');
+  await flow.finishMeeting();
+  assert.equal(calls, count * 2);
+  assert.equal(flow.ui.transcript.value, Array.from({ length: count }, (_, i) => `발언 ${count + i + 1}`).join('\n\n'));
+});
+
+test('전사 단추도 조각 전사가 모두 비면 받았다고 하지 않고 체험 횟수를 확정하지 않는다', async () => {
+  const flow = fixture(null, { '/api/transcribe': () => Response.json({ text: '' }) });
+  flow.state.keyConfigured = true;
+  flow.state.maxAudioBytes = 40_000;
+  await flow.importAudio(picked(['긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  await flow.transcribe();
+  assert.match(flow.ui.status.textContent, /전사 내용이 비어 있습니다/);
+  assert.equal(flow.calls.includes('/api/trial/finish'), false);
+  assert.ok(Array.from(flow.state.parts).every(part => !part.applied));
+});
+
+test('앞 조각은 발언이 있고 가운데는 발언 없음, 뒤 조각이 실패하면 다시 시도 때 실패한 조각만 보낸다', async () => {
+  let calls = 0;
+  const flow = fixture(null, { '/api/transcribe': () => {
+    calls++;
+    if (calls === 2) return Response.json({ text: '' });
+    if (calls === 3) return Response.json({ error: { code: 'AI_REQUEST_FAILED', message: 'AI 요청이 실패했습니다.' } }, { status: 503 });
+    return Response.json({ text: `발언 ${calls}` });
+  } }, { finishMode: 'transcript' });
+  flow.state.keyConfigured = true;
+  flow.state.maxAudioBytes = 45_000;
+  await flow.importAudio(picked(['긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  assert.equal(flow.state.parts.length, 3);
+  await flow.finishMeeting();
+  assert.equal(calls, 3);
+  await flow.finishMeeting();
+  assert.equal(calls, 4, '발언 있는 조각과 발언 없는 조각은 다시 보내지 않는다');
+  assert.equal(flow.ui.transcript.value, '발언 1\n\n발언 4');
+});
+
+test('나눠 불러오면 사라지는 알림과 함께 남는 안내에도 조각 수를 적는다', async () => {
+  const { state, ui, importAudio } = fixture();
+  state.maxAudioBytes = 40_000;
+  await importAudio(picked(['긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  assert.match(ui['workflow-status'].textContent, new RegExp(`나눠 모두 ${state.parts.length}개로 담았습니다`));
+  assert.match(ui['workflow-status'].textContent, /‘저장·분석 다시 시도’/);
+});
+
 test('빈 선택은 확인 중인 불러오기를 취소하지 않는다', async () => {
   const { state, importAudio } = fixture();
   const held = heldFile(mp4Head(), '고른 통화.m4a', 'audio/x-m4a');
