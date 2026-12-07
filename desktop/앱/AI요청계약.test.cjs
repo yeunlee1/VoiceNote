@@ -160,6 +160,30 @@ test('전사 응답은 전사 모델과 초 단위 사용량을 요약 사용량
   assert.deepEqual(result.body.aiCall, { callId: result.body.aiCall.callId, kind: 'transcription', model: 'gpt-transcribe', sent: true, usage: null, audioSeconds: 42 });
 });
 
+test('전사 글이 비거나 공백뿐이어도 실패로 보지 않고 그대로 돌려주며, 글 칸이 없으면 응답 형식 오류다', async t => {
+  // 긴 통화를 나눈 조각처럼 발언이 없는 구간은 빈 글로 온다. 전체가 비었는지는 화면이 판단한다.
+  const wav = Buffer.alloc(44);
+  wav.write('RIFF', 0); wav.writeUInt32LE(36, 4); wav.write('WAVE', 8);
+  for (const text of ['', '   ']) {
+    const server = await start(t, async () => [200, { text, usage: { type: 'duration', seconds: 3 } }]);
+    const result = await server.ai('/api/transcribe', new Uint8Array(wav), 'audio/wav');
+    assert.equal(result.status, 200, JSON.stringify(text));
+    assert.equal(result.body.text, text);
+    assert.equal(result.body.audioSeconds, 3);
+  }
+  const missing = await start(t, async () => [200, { usage: { type: 'duration', seconds: 3 } }]);
+  const failed = await missing.ai('/api/transcribe', new Uint8Array(wav), 'audio/wav');
+  assert.equal(failed.body.error.code, 'AI_RESPONSE_INVALID');
+});
+
+test('m4a 나누기 도구를 화면용 스크립트로 제공한다', async t => {
+  const server = await start(t, async () => [200, completed()]);
+  const response = await fetch(server.origin + '/audio-split.js');
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /javascript/);
+  assert.match(await response.text(), /MeetingAudioSplit/);
+});
+
 test('공용 사용량 도구를 화면용 스크립트로 제공한다', async t => {
   const server = await start(t, async () => [200, completed()]);
   const response = await fetch(server.origin + '/ai-usage.js');

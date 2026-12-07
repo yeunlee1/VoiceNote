@@ -25,7 +25,7 @@ function fixture(summaryResponse, responses = {}, { finishMode = 'minutes', ...e
   };
   // 처리기를 기억했다가 click()·close()로 부른다. 브라우저처럼 close 이벤트는 조금 뒤에 보낸다. 고르는 창은 열릴 때 finishMode의 단추를 누르고(null이면 닫고, 'manual'이면 시험이 직접 누름), 열린 때의 안내 글을 choices에 모은다.
   const nodes = new Map(), calls = [], summaryBodies = [], posts = [], requests = [];
-  const sandbox = { crypto, Blob, File, AbortController, DOMException, setTimeout, clearTimeout, setInterval, clearInterval, confirm: () => true, window: { MeetingFormats: require('./출력형식.js'), MeetingTodos: require('./할일정리.js'), MeetingActivity: require('./진행기록.js'), addEventListener() {}, removeEventListener() {} },
+  const sandbox = { crypto, Blob, File, AbortController, DOMException, setTimeout, clearTimeout, setInterval, clearInterval, confirm: () => true, window: { MeetingFormats: require('./출력형식.js'), MeetingTodos: require('./할일정리.js'), MeetingActivity: require('./진행기록.js'), MeetingAudioSplit: require('./음성나누기.js'), addEventListener() {}, removeEventListener() {} },
     URL: { createObjectURL: () => 'blob:test', revokeObjectURL() {} },
     document: { getElementById(id) { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id); }, createElement: element },
     async fetch(url, options = {}) {
@@ -141,6 +141,7 @@ test('회의명 없이 녹음·분석하면 AI 제목으로 저장한다', async
   assert.equal(ui.title.value, 'AI가 정한 제목');
 });
 
+const { mp4: fakeMp4 } = require('../tests/가짜MP4.cjs');
 const mp4Head = () => Uint8Array.from([0, 0, 0, 24, ...Buffer.from('ftypM4A '), 0, 0, 0, 0, ...Buffer.from('M4A isom')]);
 const webmHead = () => Uint8Array.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81]);
 const wavHead = () => Uint8Array.from([...Buffer.from('RIFF'), 4, 0, 0, 0, ...Buffer.from('WAVE')]);
@@ -212,11 +213,127 @@ test('형식을 확인하는 동안 나중에 고른 파일이 크기 상한에 
   await importAudio(picked(['통화 녹음.m4a', 'audio/x-m4a', mp4Head()]));
   const held = heldFile(mp4Head(), '먼저 고른 통화.m4a', 'audio/x-m4a');
   const first = importAudio(picked(held.file));
-  await importAudio(picked(['큰 통화.m4a', 'audio/x-m4a', new Uint8Array(101)]));
+  await importAudio(picked(['큰 회의.webm', 'video/webm', Buffer.concat([webmHead(), Buffer.alloc(89)])]));
   held.release();
   await first;
   assert.deepEqual(Array.from(state.parts, part => part.blob.name), ['통화 녹음.m4a']);
-  assert.match(ui.status.textContent, /22MB 이하/);
+  assert.match(ui.status.textContent, /‘큰 회의\.webm’ 파일은 22MB가 넘어/);
+});
+
+test('22MB가 넘는 m4a는 다시 압축하지 않고 나눠 불러와 조각마다 저장·전사한다', async () => {
+  const { state, ui, importAudio, finishMeeting, requests } = fixture();
+  state.keyConfigured = true;
+  state.maxAudioBytes = 40_000;
+  await importAudio(picked(['긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  assert.ok(state.parts.length >= 3, `조각 ${state.parts.length}개`);
+  assert.deepEqual(Array.from(state.parts, part => part.blob.name), Array.from(state.parts, (_, i) => `긴 통화-${String(i + 1).padStart(3, '0')}.m4a`));
+  for (const part of state.parts) assert.ok(part.blob.type === 'audio/mp4' && part.blob.size <= 40_000, `${part.blob.name} ${part.blob.size}`);
+  assert.match(ui.status.textContent, new RegExp(`‘긴 통화\\.m4a’ 파일을 다시 압축하지 않고 약 1분씩 ${state.parts.length}개로 나눠 불러왔습니다`));
+  await finishMeeting();
+  const saved = requests.filter(request => /^\/api\/recordings\/main\/[0-9a-f-]{36}\/audio\/\d+$/.test(request.url));
+  assert.deepEqual(saved.map(request => request.headers['Content-Type']), Array.from(state.parts, () => 'audio/mp4'));
+  const sent = requests.filter(request => request.url === '/api/transcribe');
+  assert.equal(sent.length, state.parts.length);
+  for (const request of sent) assert.ok(request.headers['Content-Type'] === 'audio/mp4' && request.body.size <= 40_000);
+});
+
+test('20분이 넘는 m4a는 22MB 이하여도 20분 이하의 같은 길이로 나눠 불러온다', async () => {
+  // 48kHz에서 표본 하나가 1,024틱이면 59,063개가 약 21분이다.
+  const { state, ui, importAudio } = fixture();
+  await importAudio(picked(['21분 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 59063, sizeOf: () => 4 })]));
+  assert.deepEqual(Array.from(state.parts, part => part.blob.name), ['21분 통화-001.m4a', '21분 통화-002.m4a']);
+  assert.match(ui.status.textContent, /약 11분씩 2개로 나눠 불러왔습니다/);
+});
+
+test('22MB가 넘는데 나눌 수 없거나 4시간이 넘는 파일은 이름을 알리고 앞서 불러온 원음을 지킨다', async () => {
+  for (const [name, type, bytes, message] of [
+    ['깨진 통화.m4a', 'audio/x-m4a', Buffer.concat([mp4Head(), Buffer.alloc(200)]), /나눌 수 없는 형식입니다/],
+    ['아주 긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 241, timescale: 1000, durationOf: () => 60000 }), /4시간이 넘어 불러올 수 없습니다/],
+    ['큰 녹음.wav', 'audio/wav', (() => { const wav = Buffer.concat([wavHead(), Buffer.alloc(200)]); wav.writeUInt32LE(wav.length - 8, 4); return wav; })(), /22MB가 넘어 불러올 수 없습니다/],
+  ]) {
+    const { state, ui, importAudio } = fixture();
+    await importAudio(picked(['통화 녹음.m4a', 'audio/x-m4a', mp4Head()]));
+    state.maxAudioBytes = 100;
+    await importAudio(picked(['앞 회의.m4a', 'audio/x-m4a', mp4Head()], [name, type, bytes]));
+    assert.deepEqual(Array.from(state.parts, part => part.blob.name), ['통화 녹음.m4a'], name);
+    assert.match(ui.status.textContent, message, name);
+    assert.ok(ui.status.textContent.includes(`‘${name}’`), `${name}: ${ui.status.textContent}`);
+  }
+});
+
+test('나눈 조각 하나의 전사 글이 비어도 멈추지 않고 나머지를 이어 붙이며, 모두 비면 비었다고 알린다', async () => {
+  let n = 0;
+  const one = fixture(null, { '/api/transcribe': () => Response.json({ text: ++n === 2 ? ' ' : `조각 ${n} 발언` }) }, { finishMode: 'transcript' });
+  one.state.keyConfigured = true;
+  one.state.maxAudioBytes = 40_000;
+  await one.importAudio(picked(['긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  const count = one.state.parts.length;
+  await one.finishMeeting();
+  assert.equal(one.requests.filter(request => request.url === '/api/transcribe').length, count);
+  assert.equal(one.ui.transcript.value, Array.from({ length: count }, (_, i) => i + 1).filter(i => i !== 2).map(i => `조각 ${i} 발언`).join('\n\n'));
+  assert.ok(texts(one.ui['audio-parts']).some(text => text.includes('파일 002') && text.includes('발언 없음')), texts(one.ui['audio-parts']).join(' / '));
+  const none = fixture(null, { '/api/transcribe': () => Response.json({ text: '' }) }, { finishMode: 'transcript' });
+  none.state.keyConfigured = true;
+  none.state.maxAudioBytes = 40_000;
+  await none.importAudio(picked(['조용한 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  await none.finishMeeting();
+  assert.equal(none.ui.transcript.value, '');
+  assert.match(none.ui.status.textContent, /전사 내용이 비어 있습니다/);
+});
+
+test('조각 전사가 모두 비면 실패로 알리고, 다시 시도하면 그 조각들을 다시 전사한다', async () => {
+  let calls = 0, emptyUntil = Infinity;
+  const flow = fixture(null, { '/api/transcribe': () => Response.json({ text: ++calls <= emptyUntil ? '' : `발언 ${calls}` }) }, { finishMode: 'transcript' });
+  flow.state.keyConfigured = true;
+  flow.state.maxAudioBytes = 40_000;
+  await flow.importAudio(picked(['긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  const count = flow.state.parts.length;
+  emptyUntil = count;
+  await flow.finishMeeting();
+  assert.match(flow.ui.status.textContent, /전사 내용이 비어 있습니다/);
+  assert.equal(calls, count);
+  assert.ok(Array.from(flow.state.parts).every(part => !part.applied && !part.empty), '다시 보낼 수 있게 조각 상태를 되돌린다');
+  await flow.finishMeeting();
+  assert.equal(calls, count * 2);
+  assert.equal(flow.ui.transcript.value, Array.from({ length: count }, (_, i) => `발언 ${count + i + 1}`).join('\n\n'));
+});
+
+test('전사 단추도 조각 전사가 모두 비면 받았다고 하지 않고 체험 횟수를 확정하지 않는다', async () => {
+  const flow = fixture(null, { '/api/transcribe': () => Response.json({ text: '' }) });
+  flow.state.keyConfigured = true;
+  flow.state.maxAudioBytes = 40_000;
+  await flow.importAudio(picked(['긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  await flow.transcribe();
+  assert.match(flow.ui.status.textContent, /전사 내용이 비어 있습니다/);
+  assert.equal(flow.calls.includes('/api/trial/finish'), false);
+  assert.ok(Array.from(flow.state.parts).every(part => !part.applied));
+});
+
+test('앞 조각은 발언이 있고 가운데는 발언 없음, 뒤 조각이 실패하면 다시 시도 때 실패한 조각만 보낸다', async () => {
+  let calls = 0;
+  const flow = fixture(null, { '/api/transcribe': () => {
+    calls++;
+    if (calls === 2) return Response.json({ text: '' });
+    if (calls === 3) return Response.json({ error: { code: 'AI_REQUEST_FAILED', message: 'AI 요청이 실패했습니다.' } }, { status: 503 });
+    return Response.json({ text: `발언 ${calls}` });
+  } }, { finishMode: 'transcript' });
+  flow.state.keyConfigured = true;
+  flow.state.maxAudioBytes = 45_000;
+  await flow.importAudio(picked(['긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  assert.equal(flow.state.parts.length, 3);
+  await flow.finishMeeting();
+  assert.equal(calls, 3);
+  await flow.finishMeeting();
+  assert.equal(calls, 4, '발언 있는 조각과 발언 없는 조각은 다시 보내지 않는다');
+  assert.equal(flow.ui.transcript.value, '발언 1\n\n발언 4');
+});
+
+test('나눠 불러오면 사라지는 알림과 함께 남는 안내에도 조각 수를 적는다', async () => {
+  const { state, ui, importAudio } = fixture();
+  state.maxAudioBytes = 40_000;
+  await importAudio(picked(['긴 통화.m4a', 'audio/x-m4a', fakeMp4({ count: 400, sizeOf: () => 300 })]));
+  assert.match(ui['workflow-status'].textContent, new RegExp(`나눠 모두 ${state.parts.length}개로 담았습니다`));
+  assert.match(ui['workflow-status'].textContent, /‘저장·분석 다시 시도’/);
 });
 
 test('빈 선택은 확인 중인 불러오기를 취소하지 않는다', async () => {
