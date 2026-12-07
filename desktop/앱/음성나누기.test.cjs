@@ -202,6 +202,31 @@ test('소리 설명이 가리키는 데이터 참조는 이 파일 안이어야 
   assert.equal((await Split.prepare(file(mp4({ count: 30, dref: null })), { partMaxSeconds: 0.2 })).kind, 'split', '참조표가 없어도 1번이면 이 파일 안으로 본다');
 });
 
+test('16바이트 머리(64비트 크기)의 소리 설명도 크기 칸을 지키고 참조 번호만 1로 고쳐 쓴다', async () => {
+  const result = await Split.prepare(file(mp4({ count: 30, largeEntry: true, dataReference: 2, dref: ['external', 'self'] })), { partMaxSeconds: 0.2 });
+  assert.equal(result.kind, 'split');
+  for (const part of result.parts) {
+    const stsd = Buffer.from((await Split.read(part)).stsd);
+    // stsd 머리 16바이트 뒤 소리 설명은 크기 칸 1, 형식, 64비트 크기(16바이트 머리) 다음 예약 6바이트 뒤가 참조 번호다.
+    assert.equal(stsd.readUInt32BE(16), 1);
+    assert.equal(Number(stsd.readBigUInt64BE(24)), stsd.length - 16);
+    assert.equal(stsd.readUInt16BE(16 + 16 + 6), 1);
+  }
+  await assertCovers(result.parts, 30);
+});
+
+test('표본 크기가 0인 묶음도 위치를 검사하고, 소리 바이트가 하나도 없는 트랙은 나누지 않는다', async () => {
+  // 표본 크기가 모두 0이고 첫 묶음 위치가 파일 끝 밖인 입력, 위치는 맞지만 소리 바이트가 없는 입력
+  const outside = mp4({ count: 30, sizeOf: () => 0, moovFirst: true, perChunk: 10 });
+  const stco = outside.indexOf('stco');
+  outside.writeUInt32BE(outside.length + 1000, stco + 12);
+  const silent = mp4({ count: 30, sizeOf: () => 0 });
+  for (const [name, bytes] of [['빈 묶음이 파일 밖', outside], ['소리 바이트 없음', silent]]) {
+    assert.deepEqual(await Split.prepare(file(bytes), { maxBytes: bytes.length - 1 }), { kind: 'unsplittable' }, name);
+    assert.deepEqual(await Split.prepare(file(bytes), { maxBytes: bytes.length, partMaxSeconds: 0.2 }), { kind: 'whole' }, name);
+  }
+});
+
 test('기술자 길이가 네 바이트 안에서 끝나지 않거나 선언보다 많은 소리 설명이 있으면 나누지 않고, 끝의 0 채움은 허용한다', async () => {
   for (const [name, options] of [['끝나지 않는 기술자 길이', { endlessLength: true }], ['선언보다 많은 소리 설명', { stsdCount: 1, entries: [mp4a(), mp4a()] }]]) {
     const bytes = mp4({ count: 30, ...options });
