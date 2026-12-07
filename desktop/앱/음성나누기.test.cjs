@@ -171,9 +171,60 @@ test('소리 바이트는 읽지 않고 상자 머리와 목차만 읽는다', a
   assert.ok(read < 2000 * 500 / 20, `읽은 바이트 ${read}`);
 });
 
+test('묶음이 소리 영역(mdat) 밖을 가리키거나 서로 겹치면 나눌 수 없는 것으로 보고, 크기 0인 마지막 mdat은 읽는다', async () => {
+  const inside = mp4({ count: 30, moovFirst: true, perChunk: 10 });
+  const stco = inside.indexOf('stco');
+  // 첫 묶음 위치를 목차(moov) 안의 32로 옮긴다. 파일 안이지만 소리 영역이 아니다.
+  const intoMoov = Buffer.from(inside);
+  intoMoov.writeUInt32BE(32, stco + 12);
+  // 둘째 묶음을 첫 묶음과 100바이트 뒤에서 시작하게 옮겨 두 묶음이 겹치게 한다.
+  const overlap = Buffer.from(inside);
+  overlap.writeUInt32BE(overlap.readUInt32BE(stco + 12) + 100, stco + 16);
+  for (const [name, bytes] of [['목차를 가리킴', intoMoov], ['묶음이 겹침', overlap]]) {
+    assert.deepEqual(await Split.prepare(file(bytes), { maxBytes: bytes.length - 1 }), { kind: 'unsplittable' }, name);
+    assert.deepEqual(await Split.prepare(file(bytes), { maxBytes: bytes.length, partMaxSeconds: 0.2 }), { kind: 'whole' }, name);
+  }
+  const toEnd = await Split.prepare(file(mp4({ count: 30, moovFirst: true, mdatToEnd: true })), { partMaxSeconds: 0.2 });
+  assert.equal(toEnd.kind, 'split');
+  await assertCovers(toEnd.parts, 30);
+});
+
+test('소리 설명이 가리키는 데이터 참조는 이 파일 안이어야 하고, 조각에는 1번 참조로 고쳐 쓴다', async () => {
+  const second = await Split.prepare(file(mp4({ count: 30, dataReference: 2, dref: ['external', 'self'] })), { partMaxSeconds: 0.2 });
+  assert.equal(second.kind, 'split');
+  for (const part of second.parts) assert.equal(Buffer.from((await Split.read(part)).stsd).readUInt16BE(30), 1);
+  // stsd 머리 16바이트 뒤 소리 설명 머리 8바이트와 예약 6바이트 다음이 데이터 참조 번호다.
+  await assertCovers(second.parts, 30);
+  for (const [name, options] of [['다른 파일을 가리킴', { dref: ['external'] }], ['없는 참조 번호', { dataReference: 3, dref: ['self'] }], ['참조표 없이 2번', { dataReference: 2, dref: null }]]) {
+    const bytes = mp4({ count: 30, ...options });
+    assert.deepEqual(await Split.prepare(file(bytes), { maxBytes: bytes.length - 1 }), { kind: 'unsplittable' }, name);
+  }
+  assert.equal((await Split.prepare(file(mp4({ count: 30, dref: null })), { partMaxSeconds: 0.2 })).kind, 'split', '참조표가 없어도 1번이면 이 파일 안으로 본다');
+});
+
+test('기술자 길이가 네 바이트 안에서 끝나지 않거나 선언보다 많은 소리 설명이 있으면 나누지 않고, 끝의 0 채움은 허용한다', async () => {
+  for (const [name, options] of [['끝나지 않는 기술자 길이', { endlessLength: true }], ['선언보다 많은 소리 설명', { stsdCount: 1, entries: [mp4a(), mp4a()] }]]) {
+    const bytes = mp4({ count: 30, ...options });
+    assert.deepEqual(await Split.prepare(file(bytes), { maxBytes: bytes.length - 1 }), { kind: 'unsplittable' }, name);
+  }
+  const padded = await Split.prepare(file(mp4({ count: 30, stsdTrailing: Buffer.alloc(4) })), { partMaxSeconds: 0.2 });
+  assert.equal(padded.kind, 'split');
+  const stsd = Buffer.from((await Split.read(padded.parts[0])).stsd);
+  assert.equal(stsd.readUInt32BE(0), 16 + stsd.readUInt32BE(16), '조각의 stsd에는 선언한 설명 하나만 담는다');
+});
+
+test('MPEG-4 오디오(0x40)는 AAC 계열 형식만 나누고, MPEG-2 AAC는 형식 정보 없이도 나눈다', async () => {
+  for (const aot of [1, 2, 4, 5, 29]) assert.equal((await Split.prepare(file(mp4({ count: 30, aot })), { partMaxSeconds: 0.2 })).kind, 'split', `AOT ${aot}`);
+  for (const objectType of [0x66, 0x67, 0x68]) assert.equal((await Split.prepare(file(mp4({ count: 30, objectType, noSpecific: true })), { partMaxSeconds: 0.2 })).kind, 'split', `MPEG-2 AAC ${objectType}`);
+  for (const [name, options] of [['CELP(8)', { aot: 8 }], ['USAC(42)', { aot: 42 }], ['형식 정보 없음', { noSpecific: true }]]) {
+    const bytes = mp4({ count: 30, ...options });
+    assert.deepEqual(await Split.prepare(file(bytes), { maxBytes: bytes.length - 1 }), { kind: 'unsplittable' }, name);
+  }
+});
+
 test('안내 문구는 파일 이름을 넣고, 이름이 없으면 고른 파일이라고 부른다', () => {
   assert.equal(Split.messages.unsplittable('통화.m4a'), '‘통화.m4a’ 파일은 22MB가 넘는데 나눌 수 없는 형식입니다. 22MB 이하 파일만 불러올 수 있습니다.');
   assert.equal(Split.messages.tooLong('통화.m4a'), '‘통화.m4a’ 파일은 4시간이 넘어 불러올 수 없습니다.');
-  assert.equal(Split.messages.tooBig('회의.webm'), '‘회의.webm’ 파일은 22MB가 넘어 불러올 수 없습니다. 22MB가 넘는 파일은 m4a 녹음만 나눠서 불러올 수 있습니다.');
+  assert.equal(Split.messages.tooBig('회의.webm'), '‘회의.webm’ 파일은 22MB가 넘어 불러올 수 없습니다. 22MB가 넘는 파일은 m4a·mp4(AAC) 녹음만 나눠서 불러올 수 있습니다.');
   assert.equal(Split.messages.tooLong(' '), '‘고른 파일’ 파일은 4시간이 넘어 불러올 수 없습니다.');
 });

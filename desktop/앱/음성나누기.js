@@ -15,7 +15,9 @@
   const PLAN_TRIES = 64;
   // 목차 크기·표 항목 수·최상위 상자 수와 조각 수 찾기 횟수의 안전 한도다. 넘으면 나눌 수 없는 파일로 본다.
   const AAC_TYPES = new Set([0x40, 0x66, 0x67, 0x68]);
-  // MPEG-4 AAC(0x40)와 MPEG-2 AAC 세 프로필이다. 휴대폰 MediaExtractor가 audio/mp4a-latm으로 여는 범위와 같다.
+  // MPEG-4 오디오(0x40)와 MPEG-2 AAC 세 프로필(0x66~0x68)이다.
+  const AAC_OBJECTS = new Set([1, 2, 3, 4, 5, 6, 29]);
+  // 0x40은 MPEG-4 오디오 전체라서 AudioSpecificConfig의 오디오 객체 형식이 AAC 계열(Main·LC·SSR·LTP·SBR·Scalable·PS)일 때만 나눈다.
 
   class Unsupported extends Error {
     constructor(reason) {
@@ -33,7 +35,7 @@
   const messages = {
     unsplittable: name => `‘${label(name)}’ 파일은 22MB가 넘는데 나눌 수 없는 형식입니다. 22MB 이하 파일만 불러올 수 있습니다.`,
     tooLong: name => `‘${label(name)}’ 파일은 4시간이 넘어 불러올 수 없습니다.`,
-    tooBig: name => `‘${label(name)}’ 파일은 22MB가 넘어 불러올 수 없습니다. 22MB가 넘는 파일은 m4a 녹음만 나눠서 불러올 수 있습니다.`,
+    tooBig: name => `‘${label(name)}’ 파일은 22MB가 넘어 불러올 수 없습니다. 22MB가 넘는 파일은 m4a·mp4(AAC) 녹음만 나눠서 불러올 수 있습니다.`,
   };
 
   const ascii = text => Uint8Array.from(text, c => c.charCodeAt(0));
@@ -102,11 +104,12 @@
     for (let at = 0; at + 8 <= file.size;) {
       const head = await bytesAt(file, at, Math.min(at + 16, file.size));
       const child = header(new DataView(head.buffer, head.byteOffset, head.byteLength), 0, file.size - at);
-      boxes.push({ type: child.type, start: at, end: at + child.end });
+      boxes.push({ type: child.type, start: at, body: at + child.body, end: at + child.end });
       if (boxes.length > TOP_BOX_LIMIT) throw unsupported('상자가 너무 많습니다.');
       at += child.end;
     }
     return boxes;
+    // 마지막 상자 뒤에 상자 머리(8바이트)보다 짧게 남은 바이트는 채움으로 보고 읽지 않는다.
   }
 
   function handlerOf(view, trak) {
@@ -120,23 +123,48 @@
     // MPEG-4 기술자 머리(태그 1바이트, 7비트씩 이어지는 길이 1~4바이트)를 읽는다.
     if (at + 2 > end) throw unsupported('기술자가 잘렸습니다.');
     const tag = view.getUint8(at);
-    let length = 0, pos = at + 1;
-    for (let i = 0; i < 4; i++) {
+    let length = 0, pos = at + 1, ended = false;
+    for (let i = 0; i < 4 && !ended; i++) {
       if (pos >= end) throw unsupported('기술자 길이가 잘렸습니다.');
       const byte = view.getUint8(pos++);
       length = length * 128 + (byte & 0x7f);
-      if (!(byte & 0x80)) break;
+      ended = !(byte & 0x80);
     }
+    if (!ended) throw unsupported('기술자 길이가 네 바이트 안에서 끝나지 않습니다.');
     if (pos + length > end) throw unsupported('기술자가 상자 밖으로 나갑니다.');
     return { tag, body: pos, end: pos + length };
   }
-  function checkAac(view, stsd) {
-    // 소리 설명이 하나이고 그것이 AAC(mp4a의 esds 객체 형식)인지 본다.
+  function checkReference(view, dref, index) {
+    // 소리 설명이 가리키는 데이터 참조가 이 파일 안(플래그 1)인지 본다. 참조표가 없으면 1번만 이 파일로 본다.
+    if (!dref) {
+      if (index !== 1) throw unsupported('데이터 참조표가 없는데 1번이 아닌 참조를 씁니다.');
+      return;
+    }
+    room(dref, dref.body, 8);
+    const count = view.getUint32(dref.body + 4);
+    if (index < 1 || index > count) throw unsupported('없는 데이터 참조를 가리킵니다.');
+    const target = children(view, { type: 'dref', body: dref.body + 8, end: dref.end })[index - 1];
+    if (!target || !['url ', 'urn ', 'alis'].includes(target.type)) throw unsupported('데이터 참조 항목이 없습니다.');
+    room(target, target.body, 4);
+    if (!(view.getUint8(target.body + 3) & 1)) throw unsupported('소리 데이터가 다른 파일에 있습니다.');
+  }
+  function audioObject(view, config) {
+    // 디코더 설정(13바이트) 뒤의 DecoderSpecificInfo 앞 5비트가 오디오 객체 형식이다. 31이면 뒤 6비트에 32를 더한다.
+    const specific = descriptor(view, config.body + 13, config.end);
+    if (specific.tag !== 0x05 || specific.end - specific.body < 2) throw unsupported('오디오 형식 정보가 없습니다.');
+    const first = view.getUint8(specific.body), second = view.getUint8(specific.body + 1);
+    return first >> 3 === 31 ? 32 + (((first & 0x07) << 3) | (second >> 5)) : first >> 3;
+  }
+  function soundDescription(view, raw, stsd, dref) {
+    // 소리 설명이 하나이고 AAC이며 이 파일 안의 데이터를 가리키는지 본다. 조각에 쓸 stsd(그 설명 하나, 데이터 참조 1번)를 돌려준다.
     room(stsd, stsd.body, 8);
     if (view.getUint32(stsd.body + 4) !== 1) throw unsupported('소리 설명이 하나가 아닙니다.');
     const entry = header(view, stsd.body + 8, stsd.end);
+    for (let at = entry.end; at < stsd.end; at++) if (view.getUint8(at)) throw unsupported('선언보다 많은 소리 설명이 있습니다.');
+    // 설명 뒤에는 0 채움만 허용한다.
     if (entry.type !== 'mp4a') throw unsupported('AAC 소리가 아닙니다.');
     room(entry, entry.body, 28);
+    checkReference(view, dref, view.getUint16(entry.body + 6));
     const version = view.getUint16(entry.body + 8);
     // QuickTime 소리 설명 버전 1·2는 기본 칸 뒤에 16·36바이트가 더 있다.
     const inner = { type: 'mp4a', body: entry.body + 28 + (version === 1 ? 16 : version === 2 ? 36 : 0), end: entry.end };
@@ -154,7 +182,13 @@
     if (flags & 0x20) at += 2;
     const config = descriptor(view, at, es.end);
     if (config.tag !== 0x04 || config.body >= config.end) throw unsupported('디코더 설정이 없습니다.');
-    if (!AAC_TYPES.has(view.getUint8(config.body))) throw unsupported('AAC 소리가 아닙니다.');
+    const objectType = view.getUint8(config.body);
+    if (!AAC_TYPES.has(objectType)) throw unsupported('AAC 소리가 아닙니다.');
+    if (objectType === 0x40 && !AAC_OBJECTS.has(audioObject(view, config))) throw unsupported('AAC 계열이 아닌 MPEG-4 오디오입니다.');
+    const copied = raw.slice(entry.start, entry.end);
+    new DataView(copied.buffer).setUint16(14, 1);
+    // 새 조각의 데이터 참조표에는 이 파일을 가리키는 1번 하나만 있어서, 설명의 참조 번호(머리 8바이트와 예약 6바이트 다음)를 1로 맞춘다.
+    return full('stsd', 0, 0, u32(1), copied);
   }
   function entryCount(view, child, width) {
     room(child, child.body, 8);
@@ -193,10 +227,10 @@
     return offsets;
   }
   function readOffsets(view, stsc, chunks, sizes) {
-    // 묶음표(stsc)와 묶음 위치(stco·co64)로 표본마다 파일 안 위치를 구한다.
+    // 묶음표(stsc)와 묶음 위치(stco·co64)로 표본마다 파일 안 위치를 구한다. 묶음마다 차지하는 바이트 구간(runs)도 함께 돌려준다.
     const entries = entryCount(view, stsc, 12);
     if (!entries) throw unsupported('묶음표가 비었습니다.');
-    const offsets = new Float64Array(sizes.length);
+    const offsets = new Float64Array(sizes.length), runs = [];
     let sample = 0, previous = 0;
     for (let e = 0; e < entries; e++) {
       const at = stsc.body + 8 + e * 12;
@@ -212,10 +246,20 @@
           offsets[sample] = position;
           position += sizes[sample];
         }
+        if (position > chunks[chunk - 1]) runs.push([chunks[chunk - 1], position]);
       }
     }
     if (sample !== sizes.length) throw unsupported('묶음표와 표본 수가 다릅니다.');
-    return offsets;
+    return { offsets, runs };
+  }
+  function checkRuns(runs, media) {
+    // 묶음마다 소리 영역(mdat 몸통) 하나 안에 들어 있어야 하고 묶음끼리 겹치면 안 된다. 목차나 다른 상자를 소리로 옮기지 않기 위함이다.
+    runs.sort((a, b) => a[0] - b[0]);
+    for (let i = 0; i < runs.length; i++) {
+      const [start, end] = runs[i];
+      if (i && start < runs[i - 1][1]) throw unsupported('묶음이 서로 겹칩니다.');
+      if (!media.some(([from, to]) => from <= start && end <= to)) throw unsupported('묶음이 소리 영역 밖을 가리킵니다.');
+    }
   }
 
   async function read(file) {
@@ -224,6 +268,8 @@
     if (top.some(child => child.type === 'moof')) throw unsupported('조각형 MP4입니다.');
     const moovs = top.filter(child => child.type === 'moov');
     if (moovs.length !== 1) throw unsupported('목차가 없거나 여럿입니다.');
+    const media = top.filter(child => child.type === 'mdat').map(child => [child.body, child.end]);
+    if (!media.length) throw unsupported('소리 영역(mdat)이 없습니다.');
     if (moovs[0].end - moovs[0].start > MOOV_MAX_BYTES) throw unsupported('목차가 너무 큽니다.');
     const raw = await bytesAt(file, moovs[0].start, moovs[0].end);
     const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
@@ -240,7 +286,10 @@
     const timescale = view.getUint32(mdhd.body + (wideTime ? 20 : 12));
     const language = view.getUint16(mdhd.body + (wideTime ? 32 : 20));
     if (!timescale) throw unsupported('시간 척도가 0입니다.');
-    const stbl = need(only(view, need(only(view, mdia, 'minf'), 'minf'), 'stbl'), 'stbl');
+    const minf = need(only(view, mdia, 'minf'), 'minf');
+    const stbl = need(only(view, minf, 'stbl'), 'stbl');
+    const dinf = only(view, minf, 'dinf');
+    const dref = dinf && only(view, dinf, 'dref');
     const parts = new Map();
     for (const child of children(view, stbl)) {
       if (parts.has(child.type)) throw unsupported(`${child.type} 상자가 여럿입니다.`);
@@ -249,13 +298,12 @@
     if (parts.has('ctts')) throw unsupported('표본 순서표(ctts)가 있습니다.');
     if (parts.has('stz2')) throw unsupported('작은 크기표(stz2)는 나누지 않습니다.');
     if (parts.has('stco') === parts.has('co64')) throw unsupported('묶음 위치표가 없거나 둘입니다.');
-    const stsd = need(parts.get('stsd'), 'stsd');
-    checkAac(view, stsd);
+    const stsd = soundDescription(view, raw, need(parts.get('stsd'), 'stsd'), dref);
     const sizes = readSizes(view, need(parts.get('stsz'), 'stsz'));
     const starts = readStarts(view, need(parts.get('stts'), 'stts'), sizes.length);
-    const offsets = readOffsets(view, need(parts.get('stsc'), 'stsc'), readChunks(view, parts.get('stco') || parts.get('co64')), sizes);
-    for (let i = 0; i < sizes.length; i++) if (offsets[i] + sizes[i] > file.size) throw unsupported('표본 위치가 파일 밖입니다.');
-    return { count: sizes.length, sizes, starts, offsets, timescale, language, stsd: raw.slice(stsd.start, stsd.end) };
+    const { offsets, runs } = readOffsets(view, need(parts.get('stsc'), 'stsc'), readChunks(view, parts.get('stco') || parts.get('co64')), sizes);
+    checkRuns(runs, media);
+    return { count: sizes.length, sizes, starts, offsets, timescale, language, stsd };
   }
 
   const MATRIX = table32(9, i => [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000][i]);
